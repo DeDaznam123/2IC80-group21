@@ -1,0 +1,89 @@
+services:
+  # generates TLS keys/certs automatically if missing
+  cert-gen:
+    build: ./certs
+    container_name: cert-gen
+    network_mode: none
+    volumes:
+      - ./certs:/certs
+
+  # DNS Server
+  dns-server:
+    build: ./dns
+    container_name: dns-server
+    volumes:
+      - ./dns/dnsmasq.conf:/etc/dnsmasq.conf:ro
+    networks:
+      lab_net:
+        ipv4_address: 10.20.0.53
+    restart: unless-stopped
+
+  # Web Server
+  web-server:
+    build: ./server
+    container_name: web-server
+    volumes:
+      - ./certs:/etc/nginx/certs:ro
+    networks:
+      lab_net:
+        ipv4_address: 10.20.0.10
+    depends_on:
+      cert-gen:
+        condition: service_completed_successfully
+      dns-server:
+        condition: service_started
+    restart: unless-stopped
+
+  # Victim
+  client:
+    build: ./client
+    container_name: client
+    dns:
+      - 10.20.0.53
+    volumes:
+      - ./certs:/certs:ro
+      - ./client/scripts:/workspace
+    networks:
+      lab_net:
+        ipv4_address: 10.20.0.20
+    depends_on:
+      cert-gen:
+        condition: service_completed_successfully
+      dns-server:
+        condition: service_started
+      web-server:
+        condition: service_started
+    command: ["python3", "-u", "/workspace/simulate_user.py"]
+    restart: unless-stopped
+
+  # Attacker
+  attacker:
+    build: ./attacker
+    container_name: attacker
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.send_redirects: "0"
+      net.ipv4.conf.default.send_redirects: "0"
+    dns:
+      - 10.20.0.53
+    volumes:
+      - ./attacker/workspace:/workspace
+    networks:
+      lab_net:
+        ipv4_address: 10.20.0.99
+    depends_on:
+      - dns-server
+    restart: unless-stopped
+
+networks:
+  lab_net:
+    driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: mitm-lab
+    ipam:
+      config:
+        - subnet: 10.20.0.0/24
