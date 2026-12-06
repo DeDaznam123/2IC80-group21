@@ -7,15 +7,28 @@ services:
     volumes:
       - ./certs:/certs
 
-  # DNS Server
-  dns-server:
-    build: ./dns
-    container_name: dns-server
+  # DNS Resolver
+  dns-res:
+    build: ./dns/dns-res
+    container_name: dns-res
     volumes:
-      - ./dns/dnsmasq.conf:/etc/dnsmasq.conf:ro
+      - ./dns/dns-res/dnsmasq.conf:/etc/dnsmasq.conf:ro
     networks:
       lab_net:
-        ipv4_address: 10.20.0.53
+        ipv4_address: 10.20.0.50
+    depends_on:
+      - dns-auth
+    restart: unless-stopped
+    
+  # DNS Authorative Server
+  dns-auth:
+    build: ./dns/dns-auth
+    container_name: dns-auth  
+    volumes:
+      - ./dns/dns-auth/dnsmasq.conf:/etc/dnsmasq.conf:ro
+    networks:
+      lab_net:
+        ipv4_address: 10.20.0.60
     restart: unless-stopped
 
   # Web Server
@@ -30,7 +43,7 @@ services:
     depends_on:
       cert-gen:
         condition: service_completed_successfully
-      dns-server:
+      dns-res:
         condition: service_started
     restart: unless-stopped
 
@@ -39,7 +52,7 @@ services:
     build: ./client
     container_name: client
     dns:
-      - 10.20.0.53
+      - 10.20.0.50
     volumes:
       - ./certs:/certs:ro
       - ./client/scripts:/workspace
@@ -49,7 +62,7 @@ services:
     depends_on:
       cert-gen:
         condition: service_completed_successfully
-      dns-server:
+      dns-res:
         condition: service_started
       web-server:
         condition: service_started
@@ -68,14 +81,14 @@ services:
       net.ipv4.conf.all.send_redirects: "0"
       net.ipv4.conf.default.send_redirects: "0"
     dns:
-      - 10.20.0.53
+      - 10.20.0.50
     volumes:
       - ./attacker/workspace:/workspace
     networks:
       lab_net:
         ipv4_address: 10.20.0.99
     depends_on:
-      - dns-server
+      - dns-res
     restart: unless-stopped
 
 networks:
