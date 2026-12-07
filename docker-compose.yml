@@ -23,7 +23,9 @@ services:
   # DNS Authorative Server
   dns-auth:
     build: ./dns/dns-auth
-    container_name: dns-auth  
+    container_name: dns-auth
+    cap_add: 
+      - NET_ADMIN
     volumes:
       - ./dns/dns-auth/dnsmasq.conf:/etc/dnsmasq.conf:ro
     networks:
