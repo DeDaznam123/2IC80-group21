@@ -9,10 +9,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ENV REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 
-COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY client/entrypoint.sh /entrypoint.sh
+COPY entrypoint-route.sh /entrypoint-route.sh
+RUN chmod +x /entrypoint-route.sh /entrypoint.sh
 
 WORKDIR /workspace
 
-ENTRYPOINT ["/entrypoint.sh"]
+ENTRYPOINT ["/entrypoint-route.sh", "/entrypoint.sh"]
 CMD ["sleep", "infinity"]

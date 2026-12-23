@@ -1,5 +1,4 @@
 services:
-  # generates TLS keys/certs automatically if missing
   cert-gen:
     build: ./certs
     container_name: cert-gen
@@ -7,59 +6,91 @@ services:
     volumes:
       - ./certs:/certs
 
-  # DNS Resolver
+  router:
+    build: ./router
+    container_name: router
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    networks:
+      lab_client_net:
+        ipv4_address: 10.20.0.254
+      lab_services_net:
+        ipv4_address: 10.30.0.254
+    restart: unless-stopped
+
   dns-res:
-    build: ./dns/dns-res
+    build:
+      context: .
+      dockerfile: dns/dns-res/Dockerfile
     container_name: dns-res
+    cap_add: [NET_ADMIN]
+    environment:
+      ROUTER_IP: "10.30.0.254"
     volumes:
       - ./dns/dns-res/dnsmasq.conf:/etc/dnsmasq.conf:ro
     networks:
-      lab_net:
-        ipv4_address: 10.20.0.50
+      lab_services_net:
+        ipv4_address: 10.30.0.50
     depends_on:
+      - router
       - dns-auth
     restart: unless-stopped
-    
-  # DNS Authorative Server
+
   dns-auth:
-    build: ./dns/dns-auth
+    build:
+      context: .
+      dockerfile: dns/dns-auth/Dockerfile
     container_name: dns-auth
-    cap_add: 
-      - NET_ADMIN
+    cap_add: [NET_ADMIN]
+    environment:
+      ROUTER_IP: "10.30.0.254"
     volumes:
       - ./dns/dns-auth/dnsmasq.conf:/etc/dnsmasq.conf:ro
     networks:
-      lab_net:
-        ipv4_address: 10.20.0.60
+      lab_services_net:
+        ipv4_address: 10.30.0.60
+    depends_on:
+      - router
     restart: unless-stopped
 
-  # Web Server
   web-server:
-    build: ./server
+    build:
+      context: .
+      dockerfile: server/Dockerfile
     container_name: web-server
+    cap_add: [NET_ADMIN]
+    environment:
+      ROUTER_IP: "10.30.0.254"
     volumes:
       - ./certs:/etc/nginx/certs:ro
     networks:
-      lab_net:
-        ipv4_address: 10.20.0.10
+      lab_services_net:
+        ipv4_address: 10.30.0.10
     depends_on:
       cert-gen:
         condition: service_completed_successfully
       dns-res:
         condition: service_started
+      router:
+        condition: service_started
     restart: unless-stopped
 
-  # Victim
   client:
-    build: ./client
+    build:
+      context: .
+      dockerfile: client/Dockerfile
     container_name: client
+    cap_add: [NET_ADMIN]
+    environment:
+      ROUTER_IP: "10.20.0.254"
     dns:
-      - 10.20.0.50
+      - 10.30.0.50
     volumes:
       - ./certs:/certs:ro
       - ./client/scripts:/workspace
     networks:
-      lab_net:
+      lab_client_net:
         ipv4_address: 10.20.0.20
     depends_on:
       cert-gen:
@@ -68,37 +99,45 @@ services:
         condition: service_started
       web-server:
         condition: service_started
+      router:
+        condition: service_started
     command: ["python3", "-u", "/workspace/simulate_user.py"]
     restart: unless-stopped
 
-  # Attacker
   attacker:
-    build: ./attacker
+    build:
+      context: .
+      dockerfile: attacker/Dockerfile
     container_name: attacker
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
+    cap_add: [NET_ADMIN, NET_RAW]
+    environment:
+      ROUTER_IP: "10.20.0.254"
     sysctls:
       net.ipv4.ip_forward: "1"
       net.ipv4.conf.all.send_redirects: "0"
       net.ipv4.conf.default.send_redirects: "0"
     dns:
-      - 10.20.0.50
+      - 10.30.0.50
     volumes:
       - ./attacker/workspace:/workspace
     networks:
-      lab_net:
+      lab_client_net:
         ipv4_address: 10.20.0.99
     depends_on:
+      - router
       - dns-res
     restart: unless-stopped
 
 networks:
-  lab_net:
+  lab_client_net:
     driver: bridge
     internal: true
-    driver_opts:
-      com.docker.network.bridge.name: mitm-lab
     ipam:
       config:
         - subnet: 10.20.0.0/24
+  lab_services_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.30.0.0/24
