@@ -34,10 +34,15 @@ def _find(hosts, key):
     return None
 
 
+def _print_one(v):
+    from discovery import print_profiles
+    print_profiles([v])
+
+
 def cmd_discover(args):
     ensure_iface(args.iface)
     hosts = discover_hosts(args.subnet)
-    print(f"[+] {len(hosts)} hosts on {args.subnet}")
+    print(f"[+] {len(hosts)} hosts")
     print(f"  #  {'IP':15} {'MAC':17} Hostname")
     for i, h in enumerate(hosts):
         print(f"  {i}  {h.ip:15} {h.mac or '-':17} {h.label}")
@@ -52,11 +57,28 @@ def cmd_profile(args):
     _save(hosts)
 
 
+def cmd_show(args):
+    hosts = _load()
+    if not hosts:
+        print("[-] no saved discovery — run 'discover' or 'profile' first")
+        return
+    if args.ip:
+        v = _find(hosts, args.ip)
+        if not v:
+            print(f"[-] no saved host matches '{args.ip}'")
+            return
+        _print_one(v)
+    else:
+        print(f"[+] {len(hosts)} saved hosts")
+        print_profiles(hosts)
+
+
 def cmd_attack(args):
     ensure_iface(args.iface)
-    hosts = discover_hosts(args.subnet)
-    profile(hosts, timeout=args.profile_timeout)
-    _save(hosts)
+    hosts = _load()
+    if not hosts:
+        print("[-] no saved discovery — run 'discover' first")
+        return
 
     victim = _find(hosts, args.victim)
     if not victim:
@@ -131,7 +153,7 @@ def cmd_restore(args):
 
 def main():
     ap = argparse.ArgumentParser(prog="mitm-lab")
-    ap.add_argument("--subnet", default="10.20.0.0/24")
+    ap.add_argument("--subnet", default=None, help="subnet to scan (default: auto-detect)")
     ap.add_argument("--iface", default=None, help="egress interface (default: auto)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -140,6 +162,11 @@ def main():
     p = sub.add_parser("profile")
     p.add_argument("--timeout", type=int, default=45)
     p.set_defaults(func=cmd_profile)
+
+    p = sub.add_parser("show")
+    p.add_argument("ip", nargs="?", default=None,
+                   help="IP or hostname to show (omit to show all saved hosts)")
+    p.set_defaults(func=cmd_show)
 
     p = sub.add_parser("attack")
     p.add_argument("--victim", required=True)

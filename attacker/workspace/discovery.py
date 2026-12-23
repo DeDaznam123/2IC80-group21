@@ -1,32 +1,148 @@
 import time
 import ipaddress
+import subprocess
 from collections import defaultdict
 
-from scapy.all import sniff, IP, UDP, TCP, DNS, DNSQR, conf
+from scapy.all import sniff, IP, UDP, TCP, DNS, conf, get_if_addr
 from network_mapping import arp_network_discovery
 from model import Victim
 from iface import ensure_iface
 
-DEFAULT_SUBNET = "10.20.0.0/24"
-_net = ipaddress.ip_network(DEFAULT_SUBNET)
+
+class Profiler:
+    def __init__(self, hosts: list[Victim]):
+        self.by_ip = {v.ip: v for v in hosts}
+        self._dns_servers = defaultdict(set)   # ip -> {resolver ip}
+        self._upstreams = defaultdict(set)     # resolver ip -> {auth ip}
+
+    def on_pkt(self, p) -> None:
+        if not p.haslayer(IP):
+            return
+        src, dst = p[IP].src, p[IP].dst
+
+        v = self.by_ip.get(src)
+        if v is not None and src != dst:
+            v.peers[dst] = v.peers.get(dst, 0) + 1
+
+        self._handle_dns(p, src, dst)
+        self._handle_tls(p, src)
+        self._handle_http(p, src)
+
+    def _handle_dns(self, p, src, dst):
+        if not (p.haslayer(UDP) and p.haslayer(DNS)):
+            return
+        udp, dns = p[UDP], p[DNS]
+
+        # query: client -> resolver (dport 53)
+        if udp.dport == 53 and dns.qd is not None:
+            qname = dns.qd.qname.decode(errors="ignore").rstrip(".")
+            v = self.by_ip.get(src)
+            if v is not None:
+                v.dns_queries[qname] = v.dns_queries.get(qname, 0) + 1
+                self._dns_servers[src].add(dst)
+                if v.is_resolver and dst not in self.by_ip:
+                    self._upstreams[src].add(dst)
+                    if udp.sport not in v.upstream_src_ports:
+                        v.upstream_src_ports.append(udp.sport)
+                    v.last_forwarded = dict(qname=qname, txid=dns.id,
+                                            sport=udp.sport, ts=time.time())
+
+        # response: resolver -> client (sport 53)
+        if udp.sport == 53 and dst in self.by_ip:
+            self._dns_servers[dst].add(src)
+
+    def _handle_tls(self, p, src):
+        if not (p.haslayer(TCP) and p.haslayer("TLS") and p["TLS"].msg):
+            return
+        v = self.by_ip.get(src)
+        if v is None:
+            return
+        try:
+            for ext in getattr(p["TLS"].msg[0], "ext", []):
+                if getattr(ext, "type", None) == 0 and getattr(ext, "servernames", None):
+                    for sn in ext.servernames:
+                        name = sn.servername.decode(errors="ignore")
+                        v.tls_sni[name] = v.tls_sni.get(name, 0) + 1
+        except Exception:
+            pass
+
+    def _handle_http(self, p, src):
+        if not (p.haslayer(TCP) and p.haslayer("Raw")):
+            return
+        raw = bytes(p["Raw"].load)
+        if not raw.startswith((b"GET ", b"POST ", b"HEAD ")):
+            return
+        v = self.by_ip.get(src)
+        if v is None:
+            return
+        for line in raw.split(b"\r\n"):
+            if line.lower().startswith(b"host:"):
+                host = line.split(b":", 1)[1].strip().decode(errors="ignore")
+                v.http_hosts[host] = v.http_hosts.get(host, 0) + 1
+                break
+
+    def apply(self, hosts: list[Victim]) -> list[Victim]:
+        for v in hosts:
+            if self._dns_servers.get(v.ip):
+                v.dns_server = sorted(self._dns_servers[v.ip])[0]
+                if v.dns_server in self.by_ip:
+                    v.dns_server_mac = self.by_ip[v.dns_server].mac
+            if self._upstreams.get(v.ip):
+                v.upstream = sorted(self._upstreams[v.ip])[0]
+        return hosts
 
 
-def _is_local(ip: str, net=_net) -> bool:
+def profile(hosts: list[Victim], timeout: int = 45) -> list[Victim]:
+    """Sniff traffic and enrich each host with observed DNS/peer/TLS/HTTP data."""
+    ensure_iface()
+    prof = Profiler(hosts)
+    print(f"[*] Sniffing {timeout}s to build victim profiles...")
+    sniff(iface=conf.iface, filter="udp port 53 or tcp", prn=prof.on_pkt,
+          timeout=timeout, store=False)
+    return prof.apply(hosts)
+
+
+def default_subnet() -> str:
+    """Auto-detect the local subnet from the active interface."""
+    iface = ensure_iface()
     try:
-        return ipaddress.ip_address(ip) in net
-    except ValueError:
-        return False
+        out = subprocess.check_output(
+            ["ip", "-o", "-f", "inet", "addr", "show", iface],
+            text=True, stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            if "inet" in parts:
+                cidr = parts[parts.index("inet") + 1]
+                return str(ipaddress.ip_interface(cidr).network)
+    except Exception:
+        pass
+    # last-resort fallback: derive /24 from the interface IP
+    ip = get_if_addr(iface)
+    if ip and ip != "0.0.0.0":
+        return str(ipaddress.ip_network(f"{ip}/24", strict=False))
+    return "0.0.0.0/0"
 
 
-def discover_hosts(subnet: str = DEFAULT_SUBNET) -> list[Victim]:
+def _local_ip(iface: str) -> str | None:
+    ip = get_if_addr(iface)
+    return ip if ip and ip != "0.0.0.0" else None
+
+
+def discover_hosts(subnet: str | None = None) -> list[Victim]:
+    """ARP-scan the local subnet. If subnet is None, auto-detect it."""
+    iface = ensure_iface()
+    subnet = subnet or default_subnet()
     hosts = arp_network_discovery(subnet)
+    my_ip = _local_ip(iface)
+
     out: list[Victim] = []
     seen = set()
     for h in hosts:
         if not h.ipv4 or h.ipv4 in seen:
             continue
-        # skip the bridge gateway (.1)
-        if h.ipv4.endswith(".1"):
+        # skip ourselves
+        if my_ip and h.ipv4 == my_ip:
             continue
         seen.add(h.ipv4)
         v = Victim(ip=h.ipv4, mac=h.mac, hostnames=list(h.hostname))
@@ -34,83 +150,6 @@ def discover_hosts(subnet: str = DEFAULT_SUBNET) -> list[Victim]:
             v.is_resolver = True
         out.append(v)
     return out
-
-
-def profile(hosts: list[Victim], timeout: int = 45, net=_net) -> list[Victim]:
-    ensure_iface()
-    by_ip = {v.ip: v for v in hosts}
-    dns_map = defaultdict(set)
-    resolver_upstream = defaultdict(set)
-    resolver_src_ports = defaultdict(set)
-    resolver_txids = defaultdict(list)
-    peers = defaultdict(lambda: defaultdict(int))
-    tls_sni = defaultdict(lambda: defaultdict(int))
-    http_hosts = defaultdict(lambda: defaultdict(int))
-
-    def on_pkt(p):
-        if not p.haslayer(IP):
-            return
-        src, dst = p[IP].src, p[IP].dst
-        if src in by_ip and dst in by_ip and src != dst:
-            peers[src][dst] += 1
-
-        if p.haslayer(UDP) and p[UDP].dport == 53 and p.haslayer(DNS):
-            dns = p[DNS]
-            if dns.qd is not None:
-                qname = dns.qd.qname.decode(errors="ignore").rstrip(".")
-                if src in by_ip:
-                    by_ip[src].dns_queries[qname] = by_ip[src].dns_queries.get(qname, 0) + 1
-                    dns_map[src].add(dst)
-                    if by_ip[src].is_resolver and _is_local(dst, net):
-                        resolver_upstream[src].add(dst)
-                        resolver_src_ports[src].add(p[UDP].sport)
-                        resolver_txids[src].append(
-                            dict(qname=qname, txid=dns.id,
-                                 sport=p[UDP].sport, ts=time.time()))
-
-        if p.haslayer(UDP) and p[UDP].sport == 53 and p.haslayer(DNS):
-            if dst in by_ip:
-                dns_map[dst].add(src)
-
-        if p.haslayer(TCP) and p.haslayer("TLS") and p["TLS"].msg:
-            try:
-                for ext in getattr(p["TLS"].msg[0], "ext", []):
-                    if getattr(ext, "type", None) == 0 and getattr(ext, "servernames", None):
-                        for sn in ext.servernames:
-                            name = sn.servername.decode(errors="ignore")
-                            if src in by_ip:
-                                tls_sni[src][name] += 1
-            except Exception:
-                pass
-
-        if p.haslayer(TCP) and p.haslayer("Raw"):
-            raw = bytes(p["Raw"].load)
-            if raw.startswith((b"GET ", b"POST ", b"HEAD ")):
-                for line in raw.split(b"\r\n"):
-                    if line.lower().startswith(b"host:"):
-                        host = line.split(b":", 1)[1].strip().decode(errors="ignore")
-                        if src in by_ip:
-                            http_hosts[src][host] += 1
-                        break
-
-    print(f"[*] Sniffing {timeout}s to build victim profiles...")
-    sniff(iface=conf.iface, filter="udp port 53 or tcp", prn=on_pkt,
-          timeout=timeout, store=False)
-
-    for v in hosts:
-        if v.ip in dns_map:
-            v.dns_server = sorted(dns_map[v.ip])[0]
-            if v.dns_server in by_ip:
-                v.dns_server_mac = by_ip[v.dns_server].mac
-        v.peers = dict(peers.get(v.ip, {}))
-        v.tls_sni = dict(tls_sni.get(v.ip, {}))
-        v.http_hosts = dict(http_hosts.get(v.ip, {}))
-        if v.ip in resolver_upstream and resolver_upstream[v.ip]:
-            v.upstream = sorted(resolver_upstream[v.ip])[0]
-            v.upstream_src_ports = sorted(resolver_src_ports[v.ip])
-            if resolver_txids[v.ip]:
-                v.last_forwarded = resolver_txids[v.ip][-1]
-    return hosts
 
 
 def print_profiles(hosts: list[Victim]):
